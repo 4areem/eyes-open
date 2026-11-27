@@ -15,6 +15,8 @@
 #   eyes-open <command...>        hold while <command> runs, then restore
 #   eyes-open --setup             set the phone hotspot to fall back to
 #   eyes-open --wifi-permission   ask macOS for the Wi-Fi scan's Location permission
+#   eyes-open --sudo-fast         use Touch ID instead of your password for sudo
+#   eyes-open --sudo-fast off     put the password back
 #   eyes-open --help
 #
 # Settings (environment, or ~/.config/eyes-open/config as KEY=value lines):
@@ -54,7 +56,9 @@ done
 LID_DIM="$LIBEXEC/lid-dim"
 SCAN_APP="$LIBEXEC/WiFiScan.app"
 
-usage() { sed -n '2,25p' "$self" | sed 's/^# \{0,1\}//'; }
+usage() {  # the comment block at the top of this file
+  awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$self"
+}
 
 wifi_dev() {
   networksetup -listallhardwareports 2>/dev/null \
@@ -105,8 +109,52 @@ wifi_permission() {
   rm -f "$f"
 }
 
+# ---- --sudo-fast: Touch ID for sudo ----------------------------------------
+# macOS 14+ reads /etc/pam.d/sudo_local, which survives system updates (unlike
+# editing /etc/pam.d/sudo). One line there makes sudo try Touch ID first. When
+# Touch ID can't be used (lid closed, over SSH, no sensor) sudo just asks for
+# the password as before, so this can't lock you out.
+PAM_LOCAL=/etc/pam.d/sudo_local
+PAM_TEMPLATE=/etc/pam.d/sudo_local.template
+TID_RE='^[[:space:]]*auth[[:space:]]+sufficient[[:space:]]+pam_tid\.so'
+
+touch_id_on() { grep -qE "$TID_RE" "$PAM_LOCAL" 2>/dev/null; }
+
+sudo_fast() {
+  local want=${1:-on} src tmp
+  if [ ! -f "$PAM_LOCAL" ] && [ ! -f "$PAM_TEMPLATE" ]; then
+    echo "--sudo-fast needs macOS 14 Sonoma or newer (there is no $PAM_TEMPLATE here)."
+    exit 1
+  fi
+  src=$PAM_LOCAL
+  [ -f "$src" ] || src=$PAM_TEMPLATE
+  tmp=$(mktemp -t eyes-open-pam)
+  case $want in
+    on)
+      if touch_id_on; then echo "Touch ID for sudo is already on."; rm -f "$tmp"; return; fi
+      # uncomment the template's line, or add it if there is none
+      sed -E 's/^#[[:space:]]*(auth[[:space:]]+sufficient[[:space:]]+pam_tid\.so)/\1/' "$src" > "$tmp"
+      grep -qE "$TID_RE" "$tmp" || echo 'auth       sufficient     pam_tid.so' >> "$tmp"
+      ;;
+    off)
+      if ! touch_id_on; then echo "Touch ID for sudo is already off."; rm -f "$tmp"; return; fi
+      sed -E "s/($TID_RE)/#\1/" "$PAM_LOCAL" | sed -E 's/^#[[:space:]]+auth/#auth/' > "$tmp"
+      ;;
+    *) echo "eyes-open: --sudo-fast takes on or off" >&2; rm -f "$tmp"; exit 2 ;;
+  esac
+  echo "Writing $PAM_LOCAL (asks for your password one last time):"
+  sudo install -o root -g wheel -m 644 "$tmp" "$PAM_LOCAL" || { rm -f "$tmp"; exit 1; }
+  rm -f "$tmp"
+  if [ "$want" = on ]; then
+    echo "Done. New sudo prompts ask for your fingerprint. Try it: sudo -k; sudo true"
+  else
+    echo "Done. sudo asks for your password again."
+  fi
+}
+
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
+  --sudo-fast) sudo_fast "${2:-on}"; exit 0 ;;
   --setup) setup; exit 0 ;;
   --wifi-permission) wifi_permission; exit 0 ;;
   --) shift ;;

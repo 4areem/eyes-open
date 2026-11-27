@@ -48,12 +48,40 @@ Uninstall with `./install.sh --uninstall`.
 ```
 eyes-open --setup             # hotspot name, password goes in your keychain
 eyes-open --wifi-permission   # lets it see nearby Wi-Fi names
+eyes-open --sudo-fast         # Touch ID instead of your password for sudo
 ```
+
+### Touch ID for sudo
+
+```
+eyes-open --sudo-fast         # fingerprint instead of password for sudo
+eyes-open --sudo-fast off     # back to the password
+```
+
+eyes-open needs `sudo` every time it starts, because `pmset disablesleep` is
+an admin setting. `--sudo-fast` lets your fingerprint answer that prompt, and
+every other `sudo` prompt in Terminal too.
+
+It adds one line, `auth sufficient pam_tid.so`, to `/etc/pam.d/sudo_local`.
+That's Apple's own place for this setting (macOS 14 Sonoma and newer). Unlike
+editing `/etc/pam.d/sudo`, it survives macOS updates. "Sufficient" means a
+fingerprint is enough, but it isn't required. When Touch ID can't be used,
+sudo asks for your password like before, so this can't lock you out. That
+happens when:
+
+- the lid is closed (the sensor is on the keyboard)
+- you're connected over SSH
+- you're inside tmux or screen (that needs the extra
+  [pam-reattach](https://github.com/fabianishere/pam_reattach) module)
+
+### Hotspot
 
 Also set **System Settings > Wi-Fi > Ask to join hotspots** to **Automatic**.
 A phone only broadcasts its hotspot for a while, and macOS is the only thing
 that can wake it up. Even with this, the first join after you leave can take a
 few minutes while macOS wakes the phone.
+
+### Settings
 
 Settings can also go in `~/.config/eyes-open/config` or the environment:
 
