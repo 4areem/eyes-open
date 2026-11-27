@@ -27,7 +27,7 @@ When it stops (Ctrl-C, or the command ends), normal sleep comes back.
 
 ## Install
 
-With Homebrew (coming soon):
+With Homebrew:
 
 ```
 brew install 4areem/tap/eyes-open
