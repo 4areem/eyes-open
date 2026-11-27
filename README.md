@@ -6,6 +6,7 @@ and your downloads, builds, SSH sessions and AI agents keep running.
 ```
 eyes-open                 # hold until Ctrl-C
 eyes-open make release    # hold only while a command runs
+eyes-open --low-power-mode   # same, plus Low Power Mode while the lid is shut
 ```
 
 When it stops (Ctrl-C, or the command ends), normal sleep comes back.
@@ -21,6 +22,9 @@ When it stops (Ctrl-C, or the command ends), normal sleep comes back.
   65°.
 - **Falls back to your phone's hotspot.** If you set one up and the internet
   drops (you left the house), it joins the hotspot on its own.
+- **Saves battery with the lid shut (optional).** With `--low-power-mode`,
+  Low Power Mode turns on when you close the lid and your old power mode comes
+  back when you open it. See [Low Power Mode](#low-power-mode-while-the-lid-is-shut).
 - **Comes back to real Wi-Fi.** Once on the hotspot, it checks every minute for
   any Wi-Fi you've saved. When one is in range, it moves back to it, so you
   don't burn phone data sitting at home.
@@ -74,6 +78,26 @@ happens when:
 - you're inside tmux or screen (that needs the extra
   [pam-reattach](https://github.com/fabianishere/pam_reattach) module)
 
+### Low Power Mode while the lid is shut
+
+```
+eyes-open --low-power-mode                # hold until Ctrl-C
+eyes-open --low-power-mode make release   # hold while a command runs
+```
+
+A shut laptop in a bag is usually running a download or an agent, not
+something that needs full speed. So when you close the lid, eyes-open saves
+your current power mode and turns on Low Power Mode. When you open the lid, it
+puts back exactly what you had, for battery and charger separately
+(Automatic, Low Power, or High Power on Macs that have it). It also puts it
+back when eyes-open stops.
+
+It checks the lid switch every 2 seconds and uses `pmset powermode` (or
+`lowpowermode` on older macOS). The saved mode is kept in
+`~/.local/state/eyes-open/powermode.saved`, so even if eyes-open is killed hard
+with the lid shut, the next run of eyes-open puts it back. To always have it on,
+add `EYES_OPEN_LOW_POWER=1` to your config.
+
 ### Hotspot
 
 Also set **System Settings > Wi-Fi > Ask to join hotspots** to **Automatic**.
@@ -91,8 +115,9 @@ Settings can also go in `~/.config/eyes-open/config` or the environment:
 | `EYES_OPEN_LID_DIM` | `1` | `0` leaves the screen brightness alone |
 | `EYES_OPEN_LID_DARK` | `6` | lid angle in degrees where the screen goes dark |
 | `EYES_OPEN_LID_FULL` | `65` | lid angle where the old brightness is fully back |
+| `EYES_OPEN_LOW_POWER` | `0` | `1` acts like `--low-power-mode` every time |
 
-Logs: `~/.local/state/eyes-open/wifi.log` and `lid-dim.log`.
+Logs: `~/.local/state/eyes-open/wifi.log`, `lid-dim.log` and `power.log`.
 
 ## How it works
 

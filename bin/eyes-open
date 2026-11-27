@@ -9,10 +9,14 @@
 #   - if a phone hotspot is set up (eyes-open --setup), it joins the hotspot
 #     when the internet drops, and moves back to a saved Wi-Fi when one is in
 #     range again.
+#   - with --low-power-mode, Low Power Mode is on while the lid is shut. When
+#     you open it, the power mode goes back to what it was (Automatic, High
+#     Power, or Low Power, for battery and charger each).
 #
 # Usage:
 #   eyes-open                     hold until Ctrl-C
 #   eyes-open <command...>        hold while <command> runs, then restore
+#   eyes-open --low-power-mode [command...]   same, plus Low Power Mode while the lid is shut
 #   eyes-open --setup             set the phone hotspot to fall back to
 #   eyes-open --wifi-permission   ask macOS for the Wi-Fi scan's Location permission
 #   eyes-open --sudo-fast         use Touch ID instead of your password for sudo
@@ -24,7 +28,8 @@
 #   EYES_OPEN_LID_DIM=0      leave the screen brightness alone
 #   EYES_OPEN_LID_DARK=6     lid angle (degrees) where the screen goes dark
 #   EYES_OPEN_LID_FULL=65    lid angle where the old brightness is fully back
-# Logs: ~/.local/state/eyes-open/wifi.log and lid-dim.log
+#   EYES_OPEN_LOW_POWER=1    always act as if --low-power-mode was given
+# Logs: ~/.local/state/eyes-open/wifi.log, lid-dim.log and power.log
 
 set -u
 
@@ -40,6 +45,7 @@ _env_hotspot=${EYES_OPEN_HOTSPOT+set}; _env_hotspot_val=${EYES_OPEN_HOTSPOT-}
 HOTSPOT="${EYES_OPEN_HOTSPOT-}"
 LID_DARK="${EYES_OPEN_LID_DARK:-6}"
 LID_FULL="${EYES_OPEN_LID_FULL:-65}"
+LOW_POWER="${EYES_OPEN_LOW_POWER:-0}"
 
 # The helpers live next to the script's install: ../libexec/eyes-open from
 # bin/ (install.sh and Homebrew both use that), or ./build in a checkout.
@@ -152,14 +158,18 @@ sudo_fast() {
   fi
 }
 
-case "${1:-}" in
-  -h|--help) usage; exit 0 ;;
-  --sudo-fast) sudo_fast "${2:-on}"; exit 0 ;;
-  --setup) setup; exit 0 ;;
-  --wifi-permission) wifi_permission; exit 0 ;;
-  --) shift ;;
-  -*) echo "eyes-open: unknown option $1 (see eyes-open --help)" >&2; exit 2 ;;
-esac
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h|--help) usage; exit 0 ;;
+    --sudo-fast) sudo_fast "${2:-on}"; exit 0 ;;
+    --setup) setup; exit 0 ;;
+    --wifi-permission) wifi_permission; exit 0 ;;
+    --low-power-mode) LOW_POWER=1; shift ;;
+    --) shift; break ;;
+    -*) echo "eyes-open: unknown option $1 (see eyes-open --help)" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
 
 CHECK=2            # seconds between internet checks
 GRACE_NO_WIFI=8    # offline and not on any Wi-Fi: try the hotspot after this
@@ -169,12 +179,19 @@ RETRY=15           # seconds between join attempts while still offline
 KEEPALIVE_PID=""
 WATCH_PID=""
 LID_PID=""
+POWER_PID=""
 SHOW=1             # print hotspot notes to the terminal
 [ $# -gt 0 ] && SHOW=0
 
 undo() {
-  # lid-dim first, and wait: it puts the old brightness back as it exits
+  # lid-dim and the power watcher first, and wait: they put the old
+  # brightness and power mode back as they exit
   if [ -n "$LID_PID" ]; then kill "$LID_PID" 2>/dev/null; wait "$LID_PID" 2>/dev/null; fi
+  if [ -n "$POWER_PID" ]; then
+    kill "$POWER_PID" 2>/dev/null; wait "$POWER_PID" 2>/dev/null
+    pkill -P "$POWER_PID" 2>/dev/null
+  fi
+  pm_restore ask   # in case the watcher died before it could
   for pid in $WATCH_PID $KEEPALIVE_PID; do
     pkill -P "$pid" 2>/dev/null
     kill "$pid" 2>/dev/null
@@ -345,6 +362,75 @@ CANDS
   # The offline branch now tries the hotspot again every RETRY seconds.
 }
 
+# ---- --low-power-mode: Low Power Mode while the lid is shut ----------------
+# Every 2s it reads the lid switch (AppleClamshellState). Lid shut: the current
+# power modes (battery and charger) are saved to PM_SAVED, then Low Power Mode
+# goes on for both. Lid open: the saved modes go back. The file means a crash
+# (kill -9) does not lose them: the next eyes-open puts them back.
+PM_SAVED="$LOG_DIR/powermode.saved"   # one line: <pmset key> <battery> <charger>
+
+pm_key() {  # powermode (newer macOS) or lowpowermode (older), empty if neither
+  pmset -g custom 2>/dev/null \
+    | awk '$1 == "powermode" || $1 == "lowpowermode" { print $1; exit }'
+}
+
+pm_get() {  # pm_get KEY: "<battery> <charger>", - for a source without the setting
+  pmset -g custom 2>/dev/null | awk -v k="$1" '
+    /^Battery Power:/ { s = "b" }
+    /^AC Power:/      { s = "c" }
+    $1 == k && s != "" { v[s] = $2 }
+    END { b = v["b"]; c = v["c"]; print (b == "" ? "-" : b), (c == "" ? "-" : c) }'
+}
+
+pm_note() {
+  mkdir -p "$LOG_DIR"
+  echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG_DIR/power.log"
+}
+
+pm_restore() {  # pm_restore [ask]: put the saved modes back, then forget them
+  [ -f "$PM_SAVED" ] || return 0
+  local key b c ok=1
+  read -r key b c < "$PM_SAVED" 2>/dev/null
+  [ -n "$key" ] || return 0   # the watcher just put them back itself
+  if [ "${1:-}" = ask ]; then
+    # exit path: sudo should still be fresh, but may prompt as a last resort
+    { [ "$b" = - ] || sudo -n pmset -b "$key" "$b" 2>/dev/null || sudo pmset -b "$key" "$b"; } || ok=0
+    { [ "$c" = - ] || sudo -n pmset -c "$key" "$c" 2>/dev/null || sudo pmset -c "$key" "$c"; } || ok=0
+  else
+    { [ "$b" = - ] || sudo -n pmset -b "$key" "$b"; } || ok=0
+    { [ "$c" = - ] || sudo -n pmset -c "$key" "$c"; } || ok=0
+  fi
+  [ "$ok" = 1 ] || return 1
+  rm -f "$PM_SAVED"
+  pm_note "power mode back to battery $b, charger $c"
+}
+
+lid_closed() {
+  ioreg -r -k AppleClamshellState -d 1 2>/dev/null | grep -q '"AppleClamshellState" = Yes'
+}
+
+watch_lid_power() {  # watch_lid_power KEY
+  local key=$1
+  trap 'pm_restore; exit 0' TERM INT
+  while :; do
+    if lid_closed; then
+      if [ ! -f "$PM_SAVED" ]; then
+        mkdir -p "$LOG_DIR"
+        echo "$key $(pm_get "$key")" > "$PM_SAVED"
+        if sudo -n pmset -a "$key" 1; then
+          pm_note "lid shut, Low Power Mode on (was battery $(cut -d' ' -f2 "$PM_SAVED"), charger $(cut -d' ' -f3 "$PM_SAVED"))"
+        else
+          pm_note "lid shut, but turning on Low Power Mode failed (sudo expired?)"
+          rm -f "$PM_SAVED"
+        fi
+      fi
+    elif [ -f "$PM_SAVED" ]; then
+      pm_restore
+    fi
+    sleep 2 & wait $!
+  done
+}
+
 watch_wifi() {
   local offline_since=0 last_try=0 tries=0 told_hotspot=0 last_scan=0 now grace msg
   while :; do
@@ -414,6 +500,19 @@ else
   watch_wifi &
   WATCH_PID=$!
   echo "eyes-open: if the internet drops, it joins hotspot $HOTSPOT on its own (log: $LOG)"
+fi
+
+if [ "$LOW_POWER" = 1 ]; then
+  PM_KEY=$(pm_key)
+  if [ -z "$PM_KEY" ]; then
+    echo "eyes-open: this Mac has no Low Power Mode setting in pmset, --low-power-mode off"
+  else
+    watch_lid_power "$PM_KEY" &
+    POWER_PID=$!
+    echo "eyes-open: Low Power Mode while the lid is shut, your power mode comes back when you open it"
+  fi
+else
+  pm_restore ask   # a crashed --low-power-mode run left modes saved
 fi
 
 if [ "${EYES_OPEN_LID_DIM:-1}" != 0 ] && [ -x "$LID_DIM" ]; then
