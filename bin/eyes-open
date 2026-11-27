@@ -1,0 +1,383 @@
+#!/bin/bash
+# eyes-open: keep a MacBook awake with the lid closed (pmset disablesleep)
+# until you Ctrl-C, then put normal sleep back. Like caffeinate, with or
+# without a command: no command means "hold until Ctrl-C".
+#
+# While it runs:
+#   - lid-dim makes the built-in screen follow the lid. About an inch from shut
+#     it goes dark, and on opening it fades back up to the old brightness.
+#   - if a phone hotspot is set up (eyes-open --setup), it joins the hotspot
+#     when the internet drops, and moves back to a saved Wi-Fi when one is in
+#     range again.
+#
+# Usage:
+#   eyes-open                     hold until Ctrl-C
+#   eyes-open <command...>        hold while <command> runs, then restore
+#   eyes-open --setup             set the phone hotspot to fall back to
+#   eyes-open --wifi-permission   ask macOS for the Wi-Fi scan's Location permission
+#   eyes-open --help
+#
+# Settings (environment, or ~/.config/eyes-open/config as KEY=value lines):
+#   EYES_OPEN_HOTSPOT=name   hotspot to join when offline (empty: off)
+#   EYES_OPEN_LID_DIM=0      leave the screen brightness alone
+#   EYES_OPEN_LID_DARK=6     lid angle (degrees) where the screen goes dark
+#   EYES_OPEN_LID_FULL=65    lid angle where the old brightness is fully back
+# Logs: ~/.local/state/eyes-open/wifi.log and lid-dim.log
+
+set -u
+
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/eyes-open/config"
+KEYCHAIN_SERVICE=eyes-open-hotspot
+LOG_DIR="$HOME/.local/state/eyes-open"
+LOG="$LOG_DIR/wifi.log"
+
+# Settings from the environment win over the config file.
+_env_hotspot=${EYES_OPEN_HOTSPOT+set}; _env_hotspot_val=${EYES_OPEN_HOTSPOT-}
+[ -f "$CONFIG" ] && . "$CONFIG"
+[ -n "$_env_hotspot" ] && EYES_OPEN_HOTSPOT=$_env_hotspot_val
+HOTSPOT="${EYES_OPEN_HOTSPOT-}"
+LID_DARK="${EYES_OPEN_LID_DARK:-6}"
+LID_FULL="${EYES_OPEN_LID_FULL:-65}"
+
+# The helpers live next to the script's install: ../libexec/eyes-open from
+# bin/ (install.sh and Homebrew both use that), or ./build in a checkout.
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case $link in /*) self=$link ;; *) self="$(dirname "$self")/$link" ;; esac
+done
+HERE=$(cd "$(dirname "$self")" && pwd)
+LIBEXEC="${EYES_OPEN_LIBEXEC:-}"
+for d in "$HERE/../libexec/eyes-open" "$HERE/../libexec" "$HERE/../build"; do
+  [ -z "$LIBEXEC" ] && [ -x "$d/lid-dim" ] && LIBEXEC=$(cd "$d" && pwd)
+done
+LID_DIM="$LIBEXEC/lid-dim"
+SCAN_APP="$LIBEXEC/WiFiScan.app"
+
+usage() { sed -n '2,25p' "$self" | sed 's/^# \{0,1\}//'; }
+
+wifi_dev() {
+  networksetup -listallhardwareports 2>/dev/null \
+    | awk '/^Hardware Port: Wi-Fi$/ { getline; print $2; exit }'
+}
+
+setup() {
+  local name
+  echo "eyes-open setup: the phone hotspot to join when the internet drops."
+  echo "Type its Wi-Fi name exactly as it shows in the Wi-Fi menu (empty to turn it off)."
+  printf "Hotspot name: "
+  IFS= read -r name
+  mkdir -p "$(dirname "$CONFIG")"
+  if [ -f "$CONFIG" ]; then
+    grep -v '^EYES_OPEN_HOTSPOT=' "$CONFIG" > "$CONFIG.tmp" || true
+    mv "$CONFIG.tmp" "$CONFIG"
+  fi
+  printf 'EYES_OPEN_HOTSPOT=%q\n' "$name" >> "$CONFIG"
+  if [ -z "$name" ]; then
+    echo "Hotspot fallback off."
+    return
+  fi
+  echo "Now its password. It is stored in your login keychain (item $KEYCHAIN_SERVICE),"
+  echo "never in a file. macOS asks for it twice."
+  security add-generic-password -U -s "$KEYCHAIN_SERVICE" -a "$name" -w || {
+    echo "Could not save the password. eyes-open will still try to join without it."
+  }
+  echo "Saved to $CONFIG."
+  echo
+  echo "Two more things help a lot:"
+  echo " 1. eyes-open --wifi-permission, so it can see every saved Wi-Fi in range"
+  echo "    and move off the hotspot when you get back to one."
+  echo " 2. System Settings > Wi-Fi > Ask to join hotspots: Automatic. A phone only"
+  echo "    broadcasts its hotspot for a while, and macOS is the only thing that can"
+  echo "    wake it up."
+}
+
+wifi_permission() {
+  [ -d "$SCAN_APP" ] || { echo "WiFiScan.app not found (looked in ${LIBEXEC:-nowhere})"; exit 1; }
+  local f; f=$(mktemp -t eyes-open-auth)
+  echo "Asking macOS for Location permission for Wi-Fi Scan. Click Allow if a prompt shows."
+  echo "If nothing shows, turn on Wi-Fi Scan in System Settings > Privacy & Security >"
+  echo "Location Services. Waiting up to 2 minutes..."
+  open -W -n "$SCAN_APP" --args authorize "$f"
+  if grep -q '"status":"ok"' "$f" 2>/dev/null; then echo "Allowed."
+  else echo "Not allowed yet ($(cat "$f" 2>/dev/null)). eyes-open falls back to checking your 3 newest saved networks."
+  fi
+  rm -f "$f"
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  --setup) setup; exit 0 ;;
+  --wifi-permission) wifi_permission; exit 0 ;;
+  --) shift ;;
+  -*) echo "eyes-open: unknown option $1 (see eyes-open --help)" >&2; exit 2 ;;
+esac
+
+CHECK=2            # seconds between internet checks
+GRACE_NO_WIFI=8    # offline and not on any Wi-Fi: try the hotspot after this
+GRACE_DEAD_NET=30  # on a Wi-Fi with no internet: try after this (rides out blips)
+RETRY=15           # seconds between join attempts while still offline
+
+KEEPALIVE_PID=""
+WATCH_PID=""
+LID_PID=""
+SHOW=1             # print hotspot notes to the terminal
+[ $# -gt 0 ] && SHOW=0
+
+undo() {
+  # lid-dim first, and wait: it puts the old brightness back as it exits
+  if [ -n "$LID_PID" ]; then kill "$LID_PID" 2>/dev/null; wait "$LID_PID" 2>/dev/null; fi
+  for pid in $WATCH_PID $KEEPALIVE_PID; do
+    pkill -P "$pid" 2>/dev/null
+    kill "$pid" 2>/dev/null
+  done
+  sudo -n pmset -a disablesleep 0 2>/dev/null \
+    || sudo pmset -a disablesleep 0
+  echo "eyes-open: sleep behavior restored"
+}
+
+note() {
+  mkdir -p "$LOG_DIR"
+  echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"
+  [ "$SHOW" = 1 ] && echo "eyes-open: $*" >&2
+}
+
+online() {
+  # ICMP first (cheap), then TCP in case the network blocks ping.
+  /sbin/ping -q -c 1 -t 2 1.1.1.1 >/dev/null 2>&1 \
+    || /sbin/ping -q -c 1 -t 2 8.8.8.8 >/dev/null 2>&1 \
+    || /usr/bin/nc -z -G 2 1.1.1.1 443 >/dev/null 2>&1
+}
+
+wifi_ip() { ipconfig getifaddr "$DEV" 2>/dev/null; }
+
+on_wifi() {
+  local ip; ip=$(wifi_ip)
+  [ -n "$ip" ] && [[ $ip != 169.254.* ]]
+}
+
+on_hotspot() { [[ $(wifi_ip) == 172.20.10.* ]]; }  # iPhone hotspots hand out 172.20.10.x
+
+join_hotspot() {
+  # Prints the error (if any) on stdout for the caller, returns 0 when joined.
+  # networksetup only finds the hotspot while the phone is broadcasting it.
+  if networksetup -getairportpower "$DEV" 2>/dev/null | grep -q ': Off$'; then
+    note "Wi-Fi was off, turning it on"
+    networksetup -setairportpower "$DEV" on
+    sleep 3
+  fi
+  # Without a password networksetup fails with -3900 even when the network is
+  # saved, so it comes from the login keychain (eyes-open --setup stores it).
+  local out pw
+  pw=$(security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$HOTSPOT" -w 2>/dev/null)
+  out=$(networksetup -setairportnetwork "$DEV" "$HOTSPOT" ${pw:+"$pw"} 2>&1)
+  if [ -n "$out" ] && [[ $out != *"Could not find"* ]]; then
+    # Not a "not found": maybe joining needs admin here, so retry as root.
+    out=$(sudo -n networksetup -setairportnetwork "$DEV" "$HOTSPOT" ${pw:+"$pw"} 2>&1)
+  fi
+  [ -z "$pw" ] && [ -n "$out" ] && out="$out (no saved password, run eyes-open --setup)"
+  [ -z "$out" ] && return 0
+  echo "$out" | tr '\n' ' '
+  return 1
+}
+
+# ---- leaving the hotspot when a saved Wi-Fi is back in range ----------------
+# macOS only picks a network when it joins, so once on the hotspot it stays
+# there even when a saved Wi-Fi is right here. While on the hotspot, every
+# SCAN_EVERY seconds this looks for ANY saved network (not a phone hotspot):
+#   1. WiFiScan.app scans and lists every network name in range. macOS hides
+#      names from scripts, so the app holds Location permission
+#      (eyes-open --wifi-permission). Every saved network in the scan counts.
+#   2. If the scan fails, fallback: probe the PROBE_MAX newest saved networks
+#      with networksetup. "Could not find network X" means out of range and
+#      leaves the hotspot alone (~5s each), any other answer means in range.
+# Found one: Wi-Fi goes off and on, and macOS joins the best saved network with
+# its own saved password. A network that leaves the Mac without internet is
+# skipped for a day, and one macOS will not pick over the hotspot for 10 minutes.
+SCAN_EVERY=60
+PROBE_MAX=3
+SKIP_FILE="$LOG_DIR/skip"   # lines: <epoch until> <TAB> <network name>
+scan_warned=0
+
+skipped() {  # skipped NAME: true while NAME is on the skip list
+  [ -f "$SKIP_FILE" ] || return 1
+  awk -F'\t' -v n="$1" -v now="$(date +%s)" '$2 == n && $1 > now { found = 1 } END { exit !found }' "$SKIP_FILE"
+}
+
+skip() {  # skip NAME SECONDS
+  mkdir -p "$LOG_DIR"
+  printf '%s\t%s\n' "$(( $(date +%s) + $2 ))" "$1" >> "$SKIP_FILE"
+}
+
+saved_list() {  # saved networks worth joining, newest first
+  networksetup -listpreferredwirelessnetworks "$DEV" 2>/dev/null | tail -n +2 \
+    | sed 's/^[[:space:]]*//' | while IFS= read -r n; do
+        [ -z "$n" ] || [ "$n" = "$HOTSPOT" ] && continue
+        echo "$n" | grep -qiE 'iphone|ipad' && continue   # someone's phone is still cell data
+        skipped "$n" && continue
+        echo "$n"
+      done
+}
+
+scan_wifi() {  # line 1 status, line 2 current network, then one network per line
+  [ -d "$SCAN_APP" ] || { echo "missing"; return; }
+  local f="${TMPDIR:-/tmp}/eyes-open-scan.$$.json"
+  rm -f "$f"
+  open -g -W -n "$SCAN_APP" --args scan "$f" >/dev/null 2>&1
+  [ -s "$f" ] || { echo "error"; return; }
+  /usr/bin/python3 - "$f" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(d.get("status", "error"))
+print(d.get("current", ""))
+for n in d.get("networks", []):
+    print(n)
+PY
+  rm -f "$f"
+}
+
+find_saved() {  # prints the in-range saved networks, one per line (may be empty)
+  local saved lines status n out
+  saved=$(saved_list)
+  [ -z "$saved" ] && return
+  lines=$(scan_wifi)
+  status=$(echo "$lines" | sed -n 1p)
+  if [ "$status" = ok ]; then
+    scan_warned=0
+    echo "$lines" | sed -n '3,$p' | grep -xF -- "$saved"
+    return
+  fi
+  if [ "$scan_warned" = 0 ]; then
+    note "Wi-Fi scan said '$status' (run eyes-open --wifi-permission), probing the $PROBE_MAX newest saved networks instead"
+    scan_warned=1
+  fi
+  while IFS= read -r n; do
+    [ -z "$n" ] && continue
+    out=$(networksetup -setairportnetwork "$DEV" "$n" 2>&1)
+    [[ $out == *"Could not find"* ]] && continue
+    echo "$n"
+    return
+  done <<PROBES
+$(echo "$saved" | head -n "$PROBE_MAX")
+PROBES
+}
+
+leave_hotspot() {
+  local cands names n now_on
+  cands=$(find_saved)
+  [ -z "$cands" ] && return
+  on_hotspot || { online && return; }   # a probe of an open network may have joined it already
+  names=$(echo "$cands" | paste -sd, - | sed 's/,/, /g')
+  note "saved Wi-Fi in range ($names), leaving the hotspot"
+  networksetup -setairportpower "$DEV" off
+  sleep 3
+  networksetup -setairportpower "$DEV" on
+  for _ in $(seq 1 22); do
+    sleep 2
+    if on_wifi && ! on_hotspot && online; then
+      note "moved off the hotspot"
+      return
+    fi
+  done
+  if on_hotspot; then
+    note "macOS went back to the hotspot, trying $names again in 10 minutes"
+    while IFS= read -r n; do [ -n "$n" ] && skip "$n" 600; done <<CANDS
+$cands
+CANDS
+    return
+  fi
+  # Joined something with no internet. Skip it (by name if the scan works).
+  now_on=$(scan_wifi | sed -n 2p)
+  note "moved to ${now_on:-$names} but it has no internet, skipping it for a day"
+  if [ -n "$now_on" ]; then skip "$now_on" 86400
+  else while IFS= read -r n; do [ -n "$n" ] && skip "$n" 86400; done <<CANDS
+$cands
+CANDS
+  fi
+  # The offline branch now tries the hotspot again every RETRY seconds.
+}
+
+watch_wifi() {
+  local offline_since=0 last_try=0 tries=0 told_hotspot=0 last_scan=0 now grace msg
+  while :; do
+    if online; then
+      if [ "$offline_since" -ne 0 ]; then
+        if on_hotspot; then grace="a phone hotspot"; else grace="another network"; fi
+        note "internet is back via $grace ($(( $(date +%s) - offline_since ))s offline)"
+      fi
+      offline_since=0 tries=0 told_hotspot=0
+    else
+      now=$(date +%s)
+      if [ "$offline_since" -eq 0 ]; then
+        offline_since=$now
+        note "internet lost"
+      fi
+      if on_hotspot; then
+        # Already on the phone: its cell data is out, re-joining will not help.
+        [ "$told_hotspot" = 0 ] && note "on the hotspot already, but it has no internet (phone signal?)"
+        told_hotspot=1
+      else
+        told_hotspot=0
+        grace=$GRACE_DEAD_NET
+        on_wifi || grace=$GRACE_NO_WIFI
+        if (( now - offline_since >= grace && now - last_try >= RETRY )); then
+          last_try=$now
+          tries=$(( tries + 1 ))
+          if msg=$(join_hotspot); then
+            note "joined hotspot $HOTSPOT"
+            for _ in 1 2 3 4 5 6 7 8; do online && break; sleep 2; done
+            online || note "joined $HOTSPOT but no internet yet"
+          elif [ "$tries" -eq 1 ] || [ $(( tries % 8 )) -eq 0 ]; then
+            # First failure, then about every 2 minutes, so the log stays readable.
+            note "could not join $HOTSPOT (try $tries): $msg"
+          fi
+        fi
+      fi
+    fi
+    if on_hotspot && (( $(date +%s) - last_scan >= SCAN_EVERY )); then
+      leave_hotspot
+      last_scan=$(date +%s)
+    fi
+    sleep "$CHECK"
+  done
+}
+
+sudo -v || exit 1                      # ask password once, cache it
+sudo pmset -a disablesleep 1 || exit 1
+trap undo EXIT
+echo "eyes-open: lid-close sleep disabled (sudo pmset disablesleep 1)"
+echo "eyes-open: Ctrl-C to stop and restore"
+
+# keep the sudo timestamp alive so the exit restore needs no password
+(
+  while :; do
+    sudo -n -v 2>/dev/null || exit
+    sleep 60
+  done
+) &
+KEEPALIVE_PID=$!
+
+DEV=$(wifi_dev)
+if [ -z "$HOTSPOT" ]; then
+  echo "eyes-open: no hotspot set (eyes-open --setup), staying on whatever network you are on"
+elif [ -z "$DEV" ]; then
+  echo "eyes-open: no Wi-Fi device found, hotspot fallback off"
+else
+  watch_wifi &
+  WATCH_PID=$!
+  echo "eyes-open: if the internet drops, it joins hotspot $HOTSPOT on its own (log: $LOG)"
+fi
+
+if [ "${EYES_OPEN_LID_DIM:-1}" != 0 ] && [ -x "$LID_DIM" ]; then
+  mkdir -p "$LOG_DIR"
+  "$LID_DIM" "$LID_DARK" "$LID_FULL" >> "$LOG_DIR/lid-dim.log" 2>&1 &
+  LID_PID=$!
+  echo "eyes-open: screen goes dark about an inch from shut, fades back in as you open it"
+fi
+
+if [ $# -eq 0 ]; then
+  # no command: hold like caffeinate until interrupted
+  while :; do sleep 3600 & wait $!; done
+else
+  "$@"
+fi

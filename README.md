@@ -1,0 +1,101 @@
+# eyes-open
+
+Keep a MacBook awake and online with the lid closed. Close it, put it in a bag,
+and your downloads, builds, SSH sessions and AI agents keep running.
+
+```
+eyes-open                 # hold until Ctrl-C
+eyes-open make release    # hold only while a command runs
+```
+
+When it stops (Ctrl-C, or the command ends), normal sleep comes back.
+
+## What it does
+
+- **Stays awake with the lid shut.** `caffeinate` can't do this on battery,
+  because closing the lid still sleeps the Mac. eyes-open uses
+  `pmset disablesleep`, which is why it asks for your password once.
+- **Dims like a real lid close.** The screen normally stays lit with the lid
+  down, so about an inch from shut it goes dark. When you open the lid it fades
+  back up to your old brightness, following the lid, and is fully back at about
+  65°.
+- **Falls back to your phone's hotspot.** If you set one up and the internet
+  drops (you left the house), it joins the hotspot on its own.
+- **Comes back to real Wi-Fi.** Once on the hotspot, it checks every minute for
+  any Wi-Fi you've saved. When one is in range, it moves back to it, so you
+  don't burn phone data sitting at home.
+
+## Install
+
+With Homebrew (coming soon):
+
+```
+brew install 4areem/tap/eyes-open
+```
+
+From source (needs the Xcode Command Line Tools, `xcode-select --install`):
+
+```
+git clone https://github.com/4areem/eyes-open.git
+cd eyes-open
+./install.sh            # installs to ~/.local, or ./install.sh /some/prefix
+```
+
+Uninstall with `./install.sh --uninstall`.
+
+## Setup (optional)
+
+```
+eyes-open --setup             # hotspot name, password goes in your keychain
+eyes-open --wifi-permission   # lets it see nearby Wi-Fi names
+```
+
+Also set **System Settings > Wi-Fi > Ask to join hotspots** to **Automatic**.
+A phone only broadcasts its hotspot for a while, and macOS is the only thing
+that can wake it up. Even with this, the first join after you leave can take a
+few minutes while macOS wakes the phone.
+
+Settings can also go in `~/.config/eyes-open/config` or the environment:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `EYES_OPEN_HOTSPOT` | empty | hotspot to join when offline (empty turns it off) |
+| `EYES_OPEN_LID_DIM` | `1` | `0` leaves the screen brightness alone |
+| `EYES_OPEN_LID_DARK` | `6` | lid angle in degrees where the screen goes dark |
+| `EYES_OPEN_LID_FULL` | `65` | lid angle where the old brightness is fully back |
+
+Logs: `~/.local/state/eyes-open/wifi.log` and `lid-dim.log`.
+
+## How it works
+
+- `bin/eyes-open` is a bash script. It turns on `pmset disablesleep`, keeps
+  sudo fresh so turning it off on exit never prompts, and starts the helpers.
+- `src/lid-dim` (Swift) reads the lid angle sensor (Apple HID device
+  `0x05AC:0x8104`, no permission needed) and sets the built-in screen's
+  brightness through the private DisplayServices framework.
+- `src/wifi-scan` (Swift) is a tiny background app. macOS hides Wi-Fi names
+  from scripts unless the app asking has Location permission, so this app
+  holds that permission and lists nearby networks for the script. If it can't
+  (no permission), eyes-open falls back to checking your 3 newest saved
+  networks one by one with `networksetup`.
+
+## Caveats
+
+- **Heat.** A closed laptop in a bag working hard can get hot. That's on you.
+- **The lid sensor** exists on recent MacBooks (about 2019 and later). On
+  others, lid-dim notices there's no sensor and quietly stays off.
+- **Private API.** Brightness uses DisplayServices, which Apple doesn't
+  document. A macOS update could break it. The worst case is that dimming
+  stops working.
+- **The Location prompt** for Wi-Fi Scan doesn't always show for background
+  apps. If `--wifi-permission` shows nothing, turn on Wi-Fi Scan under
+  System Settings > Privacy & Security > Location Services. It's only listed
+  there once it has asked.
+- **Hotspot detection** assumes an iPhone hotspot (it hands out `172.20.10.x`
+  addresses).
+- If eyes-open is killed hard (`kill -9`, a crash), sleep stays disabled. Fix it
+  with `sudo pmset -a disablesleep 0`.
+
+## License
+
+MIT
