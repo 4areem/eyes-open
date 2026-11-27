@@ -9,18 +9,20 @@
 #   - if a phone hotspot is set up (eyes-open --setup), it joins the hotspot
 #     when the internet drops, and moves back to a saved Wi-Fi when one is in
 #     range again.
-#   - with --low-power-mode, Low Power Mode is on while the lid is shut. When
-#     you open it, the power mode goes back to what it was (Automatic, High
-#     Power, or Low Power, for battery and charger each).
+#   - if low power is on (eyes-open --low-power), Low Power Mode is on while
+#     the lid is shut. When you open it, the power mode goes back to what it
+#     was (Automatic, High Power, or Low Power, for battery and charger each).
 #
 # Usage:
 #   eyes-open                     hold until Ctrl-C
 #   eyes-open <command...>        hold while <command> runs, then restore
-#   eyes-open --low-power-mode [command...]   same, plus Low Power Mode while the lid is shut
 #   eyes-open --setup             set the phone hotspot to fall back to
 #   eyes-open --wifi-permission   ask macOS for the Wi-Fi scan's Location permission
 #   eyes-open --sudo-fast         use Touch ID instead of your password for sudo
 #   eyes-open --sudo-fast off     put the password back
+#   eyes-open --low-power         toggle Low Power Mode while the lid is shut
+#   eyes-open --low-power on|off  set it instead of toggling (saved, and a
+#                                 running eyes-open picks it up in 2 seconds)
 #   eyes-open --help
 #
 # Settings (environment, or ~/.config/eyes-open/config as KEY=value lines):
@@ -28,7 +30,7 @@
 #   EYES_OPEN_LID_DIM=0      leave the screen brightness alone
 #   EYES_OPEN_LID_DARK=6     lid angle (degrees) where the screen goes dark
 #   EYES_OPEN_LID_FULL=65    lid angle where the old brightness is fully back
-#   EYES_OPEN_LOW_POWER=1    always act as if --low-power-mode was given
+#   EYES_OPEN_LOW_POWER=1    Low Power Mode while the lid is shut (--low-power sets it)
 # Logs: ~/.local/state/eyes-open/wifi.log, lid-dim.log and power.log
 
 set -u
@@ -40,12 +42,12 @@ LOG="$LOG_DIR/wifi.log"
 
 # Settings from the environment win over the config file.
 _env_hotspot=${EYES_OPEN_HOTSPOT+set}; _env_hotspot_val=${EYES_OPEN_HOTSPOT-}
+_env_low_power=${EYES_OPEN_LOW_POWER-}
 [ -f "$CONFIG" ] && . "$CONFIG"
 [ -n "$_env_hotspot" ] && EYES_OPEN_HOTSPOT=$_env_hotspot_val
 HOTSPOT="${EYES_OPEN_HOTSPOT-}"
 LID_DARK="${EYES_OPEN_LID_DARK:-6}"
 LID_FULL="${EYES_OPEN_LID_FULL:-65}"
-LOW_POWER="${EYES_OPEN_LOW_POWER:-0}"
 
 # The helpers live next to the script's install: ../libexec/eyes-open from
 # bin/ (install.sh and Homebrew both use that), or ./build in a checkout.
@@ -71,18 +73,22 @@ wifi_dev() {
     | awk '/^Hardware Port: Wi-Fi$/ { getline; print $2; exit }'
 }
 
+set_config() {  # set_config KEY VALUE: replace KEY's line in the config file
+  mkdir -p "$(dirname "$CONFIG")"
+  if [ -f "$CONFIG" ]; then
+    grep -v "^$1=" "$CONFIG" > "$CONFIG.tmp" || true
+    mv "$CONFIG.tmp" "$CONFIG"
+  fi
+  printf '%s=%q\n' "$1" "$2" >> "$CONFIG"
+}
+
 setup() {
   local name
   echo "eyes-open setup: the phone hotspot to join when the internet drops."
   echo "Type its Wi-Fi name exactly as it shows in the Wi-Fi menu (empty to turn it off)."
   printf "Hotspot name: "
   IFS= read -r name
-  mkdir -p "$(dirname "$CONFIG")"
-  if [ -f "$CONFIG" ]; then
-    grep -v '^EYES_OPEN_HOTSPOT=' "$CONFIG" > "$CONFIG.tmp" || true
-    mv "$CONFIG.tmp" "$CONFIG"
-  fi
-  printf 'EYES_OPEN_HOTSPOT=%q\n' "$name" >> "$CONFIG"
+  set_config EYES_OPEN_HOTSPOT "$name"
   if [ -z "$name" ]; then
     echo "Hotspot fallback off."
     return
@@ -158,13 +164,41 @@ sudo_fast() {
   fi
 }
 
+# ---- --low-power: the saved on/off switch ------------------------------------
+low_power_on() {  # the environment wins, otherwise the config file, read fresh each time
+  local v=$_env_low_power
+  [ -z "$v" ] && [ -f "$CONFIG" ] && v=$(sed -n 's/^EYES_OPEN_LOW_POWER=//p' "$CONFIG" | tail -n 1)
+  [ "$v" = 1 ]
+}
+
+low_power_toggle() {  # low_power_toggle [on|off]: no argument flips it
+  local want=$1
+  if [ -z "$want" ]; then
+    if low_power_on; then want=off; else want=on; fi
+  fi
+  case $want in
+    on)  set_config EYES_OPEN_LOW_POWER 1 ;;
+    off) set_config EYES_OPEN_LOW_POWER 0 ;;
+    *) echo "eyes-open: --low-power takes on or off, or nothing to toggle" >&2; exit 2 ;;
+  esac
+  if [ "$want" = on ]; then
+    echo "Low power: on. Closing the lid turns on Low Power Mode, opening it puts your power mode back."
+  else
+    echo "Low power: off. The lid no longer changes the power mode."
+  fi
+  echo "A running eyes-open picks this up within 2 seconds."
+  if [ -n "$_env_low_power" ]; then
+    echo "Note: EYES_OPEN_LOW_POWER=$_env_low_power is set in your environment, and that wins in this shell."
+  fi
+}
+
 while [ $# -gt 0 ]; do
   case $1 in
     -h|--help) usage; exit 0 ;;
     --sudo-fast) sudo_fast "${2:-on}"; exit 0 ;;
     --setup) setup; exit 0 ;;
     --wifi-permission) wifi_permission; exit 0 ;;
-    --low-power-mode) LOW_POWER=1; shift ;;
+    --low-power) low_power_toggle "${2:-}"; exit 0 ;;
     --) shift; break ;;
     -*) echo "eyes-open: unknown option $1 (see eyes-open --help)" >&2; exit 2 ;;
     *) break ;;
@@ -362,11 +396,12 @@ CANDS
   # The offline branch now tries the hotspot again every RETRY seconds.
 }
 
-# ---- --low-power-mode: Low Power Mode while the lid is shut ----------------
-# Every 2s it reads the lid switch (AppleClamshellState). Lid shut: the current
-# power modes (battery and charger) are saved to PM_SAVED, then Low Power Mode
-# goes on for both. Lid open: the saved modes go back. The file means a crash
-# (kill -9) does not lose them: the next eyes-open puts them back.
+# ---- low power: Low Power Mode while the lid is shut ------------------------
+# Every 2s it reads the switch (low_power_on) and the lid (AppleClamshellState).
+# Switch on and lid shut: the current power modes (battery and charger) are
+# saved to PM_SAVED, then Low Power Mode goes on for both. Lid open, or the
+# switch turned off: the saved modes go back. The file means a crash (kill -9)
+# does not lose them: the next eyes-open puts them back.
 PM_SAVED="$LOG_DIR/powermode.saved"   # one line: <pmset key> <battery> <charger>
 
 pm_key() {  # powermode (newer macOS) or lowpowermode (older), empty if neither
@@ -413,7 +448,7 @@ watch_lid_power() {  # watch_lid_power KEY
   local key=$1
   trap 'pm_restore; exit 0' TERM INT
   while :; do
-    if lid_closed; then
+    if low_power_on && lid_closed; then
       if [ ! -f "$PM_SAVED" ]; then
         mkdir -p "$LOG_DIR"
         echo "$key $(pm_get "$key")" > "$PM_SAVED"
@@ -502,17 +537,18 @@ else
   echo "eyes-open: if the internet drops, it joins hotspot $HOTSPOT on its own (log: $LOG)"
 fi
 
-if [ "$LOW_POWER" = 1 ]; then
-  PM_KEY=$(pm_key)
-  if [ -z "$PM_KEY" ]; then
-    echo "eyes-open: this Mac has no Low Power Mode setting in pmset, --low-power-mode off"
-  else
-    watch_lid_power "$PM_KEY" &
-    POWER_PID=$!
-    echo "eyes-open: Low Power Mode while the lid is shut, your power mode comes back when you open it"
-  fi
+PM_KEY=$(pm_key)
+if [ -z "$PM_KEY" ]; then
+  pm_restore ask   # nothing to watch, but put back anything a crash left saved
+  low_power_on && echo "eyes-open: this Mac has no Low Power Mode setting in pmset, low power off"
 else
-  pm_restore ask   # a crashed --low-power-mode run left modes saved
+  watch_lid_power "$PM_KEY" &
+  POWER_PID=$!
+  if low_power_on; then
+    echo "eyes-open: low power on, Low Power Mode while the lid is shut (eyes-open --low-power to toggle)"
+  else
+    echo "eyes-open: low power off (eyes-open --low-power to toggle)"
+  fi
 fi
 
 if [ "${EYES_OPEN_LID_DIM:-1}" != 0 ] && [ -x "$LID_DIM" ]; then

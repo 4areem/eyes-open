@@ -6,7 +6,7 @@ and your downloads, builds, SSH sessions and AI agents keep running.
 ```
 eyes-open                 # hold until Ctrl-C
 eyes-open make release    # hold only while a command runs
-eyes-open --low-power-mode   # same, plus Low Power Mode while the lid is shut
+eyes-open --low-power      # toggle Low Power Mode while the lid is shut
 ```
 
 When it stops (Ctrl-C, or the command ends), normal sleep comes back.
@@ -22,9 +22,10 @@ When it stops (Ctrl-C, or the command ends), normal sleep comes back.
   65°.
 - **Falls back to your phone's hotspot.** If you set one up and the internet
   drops (you left the house), it joins the hotspot on its own.
-- **Saves battery with the lid shut (optional).** With `--low-power-mode`,
-  Low Power Mode turns on when you close the lid and your old power mode comes
-  back when you open it. See [Low Power Mode](#low-power-mode-while-the-lid-is-shut).
+- **Saves battery with the lid shut (optional).** Turn it on once with
+  `eyes-open --low-power`, and from then on Low Power Mode turns on when you
+  close the lid and your old power mode comes back when you open it. See
+  [Low Power Mode](#low-power-mode-while-the-lid-is-shut).
 - **Comes back to real Wi-Fi.** Once on the hotspot, it checks every minute for
   any Wi-Fi you've saved. When one is in range, it moves back to it, so you
   don't burn phone data sitting at home.
@@ -53,6 +54,7 @@ Uninstall with `./install.sh --uninstall`.
 eyes-open --setup             # hotspot name, password goes in your keychain
 eyes-open --wifi-permission   # lets it see nearby Wi-Fi names
 eyes-open --sudo-fast         # Touch ID instead of your password for sudo
+eyes-open --low-power         # Low Power Mode while the lid is shut (toggle)
 ```
 
 ### Touch ID for sudo
@@ -81,22 +83,28 @@ happens when:
 ### Low Power Mode while the lid is shut
 
 ```
-eyes-open --low-power-mode                # hold until Ctrl-C
-eyes-open --low-power-mode make release   # hold while a command runs
+eyes-open --low-power         # toggle: on if it was off, off if it was on
+eyes-open --low-power on      # or set it
+eyes-open --low-power off
 ```
+
+It's a saved switch, not a one-time flag. Once it's on, every `eyes-open` run
+uses it until you turn it off. You can flip it while eyes-open is already
+running (from another terminal, or over SSH), and it takes effect within 2
+seconds.
 
 A shut laptop in a bag is usually running a download or an agent, not
 something that needs full speed. So when you close the lid, eyes-open saves
 your current power mode and turns on Low Power Mode. When you open the lid, it
 puts back exactly what you had, for battery and charger separately
 (Automatic, Low Power, or High Power on Macs that have it). It also puts it
-back when eyes-open stops.
+back when eyes-open stops, or when you turn the switch off with the lid shut.
 
 It checks the lid switch every 2 seconds and uses `pmset powermode` (or
 `lowpowermode` on older macOS). The saved mode is kept in
 `~/.local/state/eyes-open/powermode.saved`, so even if eyes-open is killed hard
-with the lid shut, the next run of eyes-open puts it back. To always have it on,
-add `EYES_OPEN_LOW_POWER=1` to your config.
+with the lid shut, the next run of eyes-open puts it back. The switch is the line
+`EYES_OPEN_LOW_POWER=1` in your config, which `--low-power` writes for you.
 
 ### Hotspot
 
@@ -115,7 +123,7 @@ Settings can also go in `~/.config/eyes-open/config` or the environment:
 | `EYES_OPEN_LID_DIM` | `1` | `0` leaves the screen brightness alone |
 | `EYES_OPEN_LID_DARK` | `6` | lid angle in degrees where the screen goes dark |
 | `EYES_OPEN_LID_FULL` | `65` | lid angle where the old brightness is fully back |
-| `EYES_OPEN_LOW_POWER` | `0` | `1` acts like `--low-power-mode` every time |
+| `EYES_OPEN_LOW_POWER` | `0` | `1` is Low Power Mode while the lid is shut (`--low-power` sets it) |
 
 Logs: `~/.local/state/eyes-open/wifi.log`, `lid-dim.log` and `power.log`.
 
