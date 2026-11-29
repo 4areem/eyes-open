@@ -12,6 +12,10 @@
 #   - if low power is on (eyes-open --low-power), Low Power Mode is on while
 #     the lid is shut. When you open it, the power mode goes back to what it
 #     was (Automatic, High Power, or Low Power, for battery and charger each).
+#   - while the lid is shut, the screen saver cannot start, so opening the lid
+#     does not land on the lock screen.
+#   - Ctrl-C (or the terminal closing) stops everything it started, and any
+#     eyes-open left orphaned by an earlier run whose terminal died.
 #
 # Usage:
 #   eyes-open                     hold until Ctrl-C
@@ -31,6 +35,7 @@
 #   EYES_OPEN_LID_DARK=6     lid angle (degrees) where the screen goes dark
 #   EYES_OPEN_LID_FULL=65    lid angle where the old brightness is fully back
 #   EYES_OPEN_LOW_POWER=1    Low Power Mode while the lid is shut (--low-power sets it)
+#   EYES_OPEN_LID_LOCK=1     let macOS lock the screen while the lid is shut
 # Logs: ~/.local/state/eyes-open/wifi.log, lid-dim.log and power.log
 
 set -u
@@ -217,6 +222,59 @@ POWER_PID=""
 SHOW=1             # print hotspot notes to the terminal
 [ $# -gt 0 ] && SHOW=0
 
+# ---- cleanup: nothing eyes-open starts outlives it -----------------------------
+descendants() {  # descendants PID...: every process under them, from one ps snapshot
+  ps -A -o pid= -o ppid= | awk -v roots="$*" '
+    { kids[$2] = kids[$2] " " $1 }
+    END {
+      t = split(roots, q, " ")
+      for (h = 1; h <= t; h++) {
+        m = split(kids[q[h]], k, " ")
+        for (j = 1; j <= m; j++) if (!(k[j] in seen)) { seen[k[j]] = 1; q[++t] = k[j]; print k[j] }
+      }
+    }'
+}
+
+alive_any() { local p; for p in "$@"; do kill -0 "$p" 2>/dev/null && return 0; done; return 1; }
+
+stop_pids() {  # stop_pids PID...: TERM them, KILL whatever is still there after 3s
+  [ $# -gt 0 ] || return 0
+  kill "$@" 2>/dev/null
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    alive_any "$@" || return 0
+    sleep 0.3
+  done
+  kill -9 "$@" 2>/dev/null
+}
+
+orphans() {  # eyes-open runs (and their lid-dims) whose terminal is gone: parent is launchd
+  ps -A -o pid= -o ppid= -o command= | awk -v me=$$ '
+    $1 == me || $2 != 1 { next }
+    $3 ~ /(^|\/)bash$/ && $4 ~ /(^|\/)eyes-open$/ { print $1; next }
+    $3 ~ /(^|\/)lid-dim$/ { print $1 }'
+}
+
+kill_orphans() {  # prints how many orphaned processes it found
+  local o p dims="" rest=""
+  o=$(orphans)
+  [ -n "$o" ] || { echo 0; return; }
+  # shellcheck disable=SC2086
+  for p in $o $(descendants $o); do
+    case $(ps -o comm= -p "$p" 2>/dev/null) in
+      lid-dim|*/lid-dim) dims="$dims $p" ;;   # TERM: it puts the brightness back
+      *) rest="$rest $p" ;;
+    esac
+  done
+  # KILL, not TERM: an orphan's own cleanup would run sudo with no terminal
+  # (a Touch ID prompt out of nowhere). The run doing this puts sleep and the
+  # power mode back itself.
+  # shellcheck disable=SC2086
+  [ -n "$rest" ] && kill -9 $rest 2>/dev/null
+  # shellcheck disable=SC2086
+  stop_pids $dims
+  echo "$o" | wc -l | tr -d ' '
+}
+
 undo() {
   # lid-dim and the power watcher first, and wait: they put the old
   # brightness and power mode back as they exit
@@ -225,11 +283,13 @@ undo() {
     kill "$POWER_PID" 2>/dev/null; wait "$POWER_PID" 2>/dev/null
     pkill -P "$POWER_PID" 2>/dev/null
   fi
+  local n; n=$(kill_orphans)   # before pm_restore: an orphan may hold saved power modes
+  [ "$n" != 0 ] && echo "eyes-open: stopped $n orphaned eyes-open process(es)"
   pm_restore ask   # in case the watcher died before it could
-  for pid in $WATCH_PID $KEEPALIVE_PID; do
-    pkill -P "$pid" 2>/dev/null
-    kill "$pid" 2>/dev/null
-  done
+  # everything else this run started: watchers, keepalive, caffeinate, a
+  # wrapped command that ignored Ctrl-C, and their children
+  # shellcheck disable=SC2046
+  stop_pids $(descendants $$)
   sudo -n pmset -a disablesleep 0 2>/dev/null \
     || sudo pmset -a disablesleep 0
   echo "eyes-open: sleep behavior restored"
@@ -444,6 +504,30 @@ lid_closed() {
   ioreg -r -k AppleClamshellState -d 1 2>/dev/null | grep -q '"AppleClamshellState" = Yes'
 }
 
+# ---- no lock screen after a long lid-shut stretch --------------------------
+# With sleep disabled the screen stays on behind the shut lid, so macOS counts
+# you as idle, starts the screen saver after its idle time (Lock Screen
+# settings) and locks the Mac. While the lid is shut this holds a "keep the
+# display on" assertion (caffeinate -d), which stops the screen saver from
+# starting, so opening the lid lands back on the desktop. Lid open: released,
+# so the normal idle lock works. EYES_OPEN_LID_LOCK=1 keeps the macOS lock.
+watch_lid_lock() {
+  local hold=""
+  trap '[ -n "$hold" ] && kill "$hold" 2>/dev/null; exit 0' TERM INT
+  while :; do
+    if lid_closed; then
+      if [ -z "$hold" ] || ! kill -0 "$hold" 2>/dev/null; then
+        caffeinate -d -w $$ &
+        hold=$!
+      fi
+    elif [ -n "$hold" ]; then
+      kill "$hold" 2>/dev/null; wait "$hold" 2>/dev/null
+      hold=""
+    fi
+    sleep 2 & wait $!
+  done
+}
+
 watch_lid_power() {  # watch_lid_power KEY
   local key=$1
   trap 'pm_restore; exit 0' TERM INT
@@ -512,10 +596,32 @@ watch_wifi() {
 }
 
 sudo -v || exit 1                      # ask password once, cache it
+n=$(kill_orphans)   # a run whose terminal died would turn sleep back on when it ends
+[ "$n" != 0 ] && echo "eyes-open: stopped $n orphaned eyes-open process(es) from an earlier run"
 sudo pmset -a disablesleep 1 || exit 1
 trap undo EXIT
+# bash 3.2 does not always run the EXIT trap when a signal ends the script, so
+# turn each into a plain exit
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 echo "eyes-open: lid-close sleep disabled (sudo pmset disablesleep 1)"
 echo "eyes-open: Ctrl-C to stop and restore"
+
+# If the terminal that started this goes away, the parent becomes launchd
+# (pid 1) and nothing would ever Ctrl-C it. Stop then, so nothing is left.
+(
+  while :; do
+    sleep 10
+    kill -0 $$ 2>/dev/null || exit
+    [ "$(ps -o ppid= -p $$ 2>/dev/null | tr -d ' ')" = 1 ] && kill -TERM $$
+  done
+) &
+
+if [ "${EYES_OPEN_LID_LOCK:-0}" != 1 ]; then
+  watch_lid_lock &
+  echo "eyes-open: no lock screen when you open the lid (EYES_OPEN_LID_LOCK=1 keeps it)"
+fi
 
 # keep the sudo timestamp alive so the exit restore needs no password
 (

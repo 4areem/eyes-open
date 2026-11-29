@@ -26,6 +26,15 @@ When it stops (Ctrl-C, or the command ends), normal sleep comes back.
   `eyes-open --low-power`, and from then on Low Power Mode turns on when you
   close the lid and your old power mode comes back when you open it. See
   [Low Power Mode](#low-power-mode-while-the-lid-is-shut).
+- **No lock screen when you open the lid.** The screen stays on behind the
+  shut lid, so macOS would count you as idle, start the screen saver and lock
+  the Mac. While the lid is shut eyes-open holds a "keep the display on"
+  assertion (`caffeinate -d`), so the screen saver never starts. Once the lid
+  is open again it lets go, and your normal idle lock works.
+- **Leaves nothing behind.** Ctrl-C stops every process it started. If the
+  terminal it ran in is closed, it notices within 10 seconds and cleans up the
+  same way. Any eyes-open left orphaned by an earlier run is stopped when the
+  next one starts or ends.
 - **Comes back to real Wi-Fi.** Once on the hotspot, it checks every minute for
   any Wi-Fi you've saved. When one is in range, it moves back to it, so you
   don't burn phone data sitting at home.
@@ -124,6 +133,7 @@ Settings can also go in `~/.config/eyes-open/config` or the environment:
 | `EYES_OPEN_LID_DARK` | `6` | lid angle in degrees where the screen goes dark |
 | `EYES_OPEN_LID_FULL` | `65` | lid angle where the old brightness is fully back |
 | `EYES_OPEN_LOW_POWER` | `0` | `1` is Low Power Mode while the lid is shut (`--low-power` sets it) |
+| `EYES_OPEN_LID_LOCK` | `0` | `1` lets macOS lock the screen while the lid is shut |
 
 Logs: `~/.local/state/eyes-open/wifi.log`, `lid-dim.log` and `power.log`.
 
