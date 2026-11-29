@@ -14,6 +14,11 @@
 #     was (Automatic, High Power, or Low Power, for battery and charger each).
 #   - while the lid is shut, the screen saver cannot start, so opening the lid
 #     does not land on the lock screen.
+#   - with the lid open you pick one of two screen modes (eyes-open --unlocked):
+#       idle lock (default): the screen saver starts and the Mac locks after
+#         your normal idle time (Lock Screen settings), like without eyes-open.
+#       unlocked 24/7: the screen stays on and unlocked the whole time, even
+#         left untouched for hours. Anyone at the Mac can use it.
 #   - Ctrl-C (or the terminal closing) stops everything it started, and any
 #     eyes-open left orphaned by an earlier run whose terminal died.
 #
@@ -27,6 +32,8 @@
 #   eyes-open --low-power         toggle Low Power Mode while the lid is shut
 #   eyes-open --low-power on|off  set it instead of toggling (saved, and a
 #                                 running eyes-open picks it up in 2 seconds)
+#   eyes-open --unlocked          toggle unlocked 24/7 (off: idle lock)
+#   eyes-open --unlocked on|off   set it instead of toggling (saved, live too)
 #   eyes-open --help
 #
 # Settings (environment, or ~/.config/eyes-open/config as KEY=value lines):
@@ -36,6 +43,7 @@
 #   EYES_OPEN_LID_FULL=65    lid angle where the old brightness is fully back
 #   EYES_OPEN_LOW_POWER=1    Low Power Mode while the lid is shut (--low-power sets it)
 #   EYES_OPEN_LID_LOCK=1     let macOS lock the screen while the lid is shut
+#   EYES_OPEN_UNLOCKED=1     unlocked 24/7: never lock, lid open or shut (--unlocked sets it)
 # Logs: ~/.local/state/eyes-open/wifi.log, lid-dim.log and power.log
 
 set -u
@@ -48,6 +56,7 @@ LOG="$LOG_DIR/wifi.log"
 # Settings from the environment win over the config file.
 _env_hotspot=${EYES_OPEN_HOTSPOT+set}; _env_hotspot_val=${EYES_OPEN_HOTSPOT-}
 _env_low_power=${EYES_OPEN_LOW_POWER-}
+_env_unlocked=${EYES_OPEN_UNLOCKED-}
 [ -f "$CONFIG" ] && . "$CONFIG"
 [ -n "$_env_hotspot" ] && EYES_OPEN_HOTSPOT=$_env_hotspot_val
 HOTSPOT="${EYES_OPEN_HOTSPOT-}"
@@ -197,6 +206,36 @@ low_power_toggle() {  # low_power_toggle [on|off]: no argument flips it
   fi
 }
 
+# ---- --unlocked: the saved screen mode switch -------------------------------
+unlocked_on() {  # the environment wins, otherwise the config file, read fresh each time
+  local v=$_env_unlocked
+  [ -z "$v" ] && [ -f "$CONFIG" ] && v=$(sed -n 's/^EYES_OPEN_UNLOCKED=//p' "$CONFIG" | tail -n 1)
+  [ "$v" = 1 ]
+}
+
+unlocked_toggle() {  # unlocked_toggle [on|off]: no argument flips it
+  local want=$1
+  if [ -z "$want" ]; then
+    if unlocked_on; then want=off; else want=on; fi
+  fi
+  case $want in
+    on)  set_config EYES_OPEN_UNLOCKED 1 ;;
+    off) set_config EYES_OPEN_UNLOCKED 0 ;;
+    *) echo "eyes-open: --unlocked takes on or off, or nothing to toggle" >&2; exit 2 ;;
+  esac
+  if [ "$want" = on ]; then
+    echo "Screen: unlocked 24/7. While eyes-open runs the screen stays on and unlocked,"
+    echo "lid open or shut, even left untouched. Anyone at the Mac can use it."
+  else
+    echo "Screen: idle lock (the default). With the lid open, the screen saver starts and"
+    echo "the Mac locks after your normal idle time. Shutting the lid still never locks it."
+  fi
+  echo "A running eyes-open picks this up within 2 seconds."
+  if [ -n "$_env_unlocked" ]; then
+    echo "Note: EYES_OPEN_UNLOCKED=$_env_unlocked is set in your environment, and that wins in this shell."
+  fi
+}
+
 while [ $# -gt 0 ]; do
   case $1 in
     -h|--help) usage; exit 0 ;;
@@ -204,6 +243,7 @@ while [ $# -gt 0 ]; do
     --setup) setup; exit 0 ;;
     --wifi-permission) wifi_permission; exit 0 ;;
     --low-power) low_power_toggle "${2:-}"; exit 0 ;;
+    --unlocked) unlocked_toggle "${2:-}"; exit 0 ;;
     --) shift; break ;;
     -*) echo "eyes-open: unknown option $1 (see eyes-open --help)" >&2; exit 2 ;;
     *) break ;;
@@ -511,11 +551,12 @@ lid_closed() {
 # display on" assertion (caffeinate -d), which stops the screen saver from
 # starting, so opening the lid lands back on the desktop. Lid open: released,
 # so the normal idle lock works. EYES_OPEN_LID_LOCK=1 keeps the macOS lock.
+# Unlocked 24/7 (--unlocked, read every 2s) holds it with the lid open too.
 watch_lid_lock() {
   local hold=""
   trap '[ -n "$hold" ] && kill "$hold" 2>/dev/null; exit 0' TERM INT
   while :; do
-    if lid_closed; then
+    if unlocked_on || { [ "${EYES_OPEN_LID_LOCK:-0}" != 1 ] && lid_closed; }; then
       if [ -z "$hold" ] || ! kill -0 "$hold" 2>/dev/null; then
         caffeinate -d -w $$ &
         hold=$!
@@ -618,9 +659,14 @@ echo "eyes-open: Ctrl-C to stop and restore"
   done
 ) &
 
-if [ "${EYES_OPEN_LID_LOCK:-0}" != 1 ]; then
-  watch_lid_lock &
-  echo "eyes-open: no lock screen when you open the lid (EYES_OPEN_LID_LOCK=1 keeps it)"
+# Always running, so --unlocked can be flipped while eyes-open runs.
+watch_lid_lock &
+if unlocked_on; then
+  echo "eyes-open: screen unlocked 24/7, never locks while this runs (eyes-open --unlocked to toggle)"
+else
+  [ "${EYES_OPEN_LID_LOCK:-0}" != 1 ] \
+    && echo "eyes-open: no lock screen when you open the lid (EYES_OPEN_LID_LOCK=1 keeps it)"
+  echo "eyes-open: screen idle lock, lid open locks after your idle time (eyes-open --unlocked to toggle)"
 fi
 
 # keep the sudo timestamp alive so the exit restore needs no password

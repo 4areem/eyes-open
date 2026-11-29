@@ -7,6 +7,7 @@ and your downloads, builds, SSH sessions and AI agents keep running.
 eyes-open                 # hold until Ctrl-C
 eyes-open make release    # hold only while a command runs
 eyes-open --low-power      # toggle Low Power Mode while the lid is shut
+eyes-open --unlocked       # toggle unlocked 24/7 (default: idle lock)
 ```
 
 When it stops (Ctrl-C, or the command ends), normal sleep comes back.
@@ -31,6 +32,8 @@ When it stops (Ctrl-C, or the command ends), normal sleep comes back.
   the Mac. While the lid is shut eyes-open holds a "keep the display on"
   assertion (`caffeinate -d`), so the screen saver never starts. Once the lid
   is open again it lets go, and your normal idle lock works.
+- **Two screen modes for the open lid.** Idle lock (the default) or unlocked
+  24/7. See [Screen modes](#screen-modes-idle-lock-or-unlocked-247).
 - **Leaves nothing behind.** Ctrl-C stops every process it started. If the
   terminal it ran in is closed, it notices within 10 seconds and cleans up the
   same way. Any eyes-open left orphaned by an earlier run is stopped when the
@@ -64,6 +67,7 @@ eyes-open --setup             # hotspot name, password goes in your keychain
 eyes-open --wifi-permission   # lets it see nearby Wi-Fi names
 eyes-open --sudo-fast         # Touch ID instead of your password for sudo
 eyes-open --low-power         # Low Power Mode while the lid is shut (toggle)
+eyes-open --unlocked          # unlocked 24/7 instead of idle lock (toggle)
 ```
 
 ### Touch ID for sudo
@@ -115,6 +119,27 @@ It checks the lid switch every 2 seconds and uses `pmset powermode` (or
 with the lid shut, the next run of eyes-open puts it back. The switch is the line
 `EYES_OPEN_LOW_POWER=1` in your config, which `--low-power` writes for you.
 
+### Screen modes: idle lock or unlocked 24/7
+
+```
+eyes-open --unlocked          # toggle: on if it was off, off if it was on
+eyes-open --unlocked on       # or set it
+eyes-open --unlocked off
+```
+
+Shutting the lid never locks the Mac in either mode. The difference is what
+happens with the lid open:
+
+| Mode | With the lid open |
+| --- | --- |
+| **Idle lock** (default) | Works like a Mac without eyes-open. After your idle time (System Settings > Lock Screen) the screen saver starts and the Mac locks, then the display turns off. |
+| **Unlocked 24/7** | The screen stays on and unlocked the whole time eyes-open runs, even left untouched for hours. Good for watching a long job. Anyone who walks up to the Mac can use it. |
+
+Like `--low-power`, it's a saved switch that a running eyes-open picks up
+within 2 seconds. Unlocked 24/7 holds `caffeinate -d` for as long as eyes-open
+runs, and lets go when it stops. The switch is the line `EYES_OPEN_UNLOCKED=1`
+in your config.
+
 ### Hotspot
 
 Also set **System Settings > Wi-Fi > Ask to join hotspots** to **Automatic**.
@@ -134,6 +159,7 @@ Settings can also go in `~/.config/eyes-open/config` or the environment:
 | `EYES_OPEN_LID_FULL` | `65` | lid angle where the old brightness is fully back |
 | `EYES_OPEN_LOW_POWER` | `0` | `1` is Low Power Mode while the lid is shut (`--low-power` sets it) |
 | `EYES_OPEN_LID_LOCK` | `0` | `1` lets macOS lock the screen while the lid is shut |
+| `EYES_OPEN_UNLOCKED` | `0` | `1` is unlocked 24/7: never locks, lid open or shut (`--unlocked` sets it) |
 
 Logs: `~/.local/state/eyes-open/wifi.log`, `lid-dim.log` and `power.log`.
 
