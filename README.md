@@ -60,6 +60,23 @@ cd eyes-open
 
 Uninstall with `./install.sh --uninstall`.
 
+## Update
+
+With Homebrew:
+
+```
+brew update && brew upgrade 4areem/tap/eyes-open
+```
+
+From source, in the folder you cloned:
+
+```
+git pull && ./install.sh
+```
+
+Your settings (`~/.config/eyes-open/config`) and hotspot password are kept. A
+running eyes-open keeps the old version until you Ctrl-C it and start it again.
+
 ## Setup (optional)
 
 ```
