@@ -19,6 +19,9 @@
 #         your normal idle time (Lock Screen settings), like without eyes-open.
 #       unlocked 24/7: the screen stays on and unlocked the whole time, even
 #         left untouched for hours. Anyone at the Mac can use it.
+#   - locking never stops anything: lock the Mac yourself (Control-Command-Q)
+#     and close the lid, and your work keeps running and online behind the
+#     lock screen. eyes-open only stops sleep, not the screen saver or lock.
 #   - Ctrl-C (or the terminal closing) stops everything it started, and any
 #     eyes-open left orphaned by an earlier run whose terminal died.
 #
@@ -40,7 +43,7 @@
 #   EYES_OPEN_HOTSPOT=name   hotspot to join when offline (empty: off)
 #   EYES_OPEN_LID_DIM=0      leave the screen brightness alone
 #   EYES_OPEN_LID_DARK=6     lid angle (degrees) where the screen goes dark
-#   EYES_OPEN_LID_FULL=65    lid angle where the old brightness is fully back
+#   EYES_OPEN_LID_FULL=80    lid angle where the old brightness is fully back
 #   EYES_OPEN_LOW_POWER=1    Low Power Mode while the lid is shut (--low-power sets it)
 #   EYES_OPEN_LID_LOCK=1     let macOS lock the screen while the lid is shut
 #   EYES_OPEN_UNLOCKED=1     unlocked 24/7: never lock, lid open or shut (--unlocked sets it)
@@ -61,7 +64,7 @@ _env_unlocked=${EYES_OPEN_UNLOCKED-}
 [ -n "$_env_hotspot" ] && EYES_OPEN_HOTSPOT=$_env_hotspot_val
 HOTSPOT="${EYES_OPEN_HOTSPOT-}"
 LID_DARK="${EYES_OPEN_LID_DARK:-6}"
-LID_FULL="${EYES_OPEN_LID_FULL:-65}"
+LID_FULL="${EYES_OPEN_LID_FULL:-80}"
 
 # The helpers live next to the script's install: ../libexec/eyes-open from
 # bin/ (install.sh and Homebrew both use that), or ./build in a checkout.
@@ -253,7 +256,15 @@ done
 CHECK=2            # seconds between internet checks
 GRACE_NO_WIFI=8    # offline and not on any Wi-Fi: try the hotspot after this
 GRACE_DEAD_NET=30  # on a Wi-Fi with no internet: try after this (rides out blips)
-RETRY=15           # seconds between join attempts while still offline
+RETRY=15           # seconds between join attempts in the first 5 minutes offline
+# Backoff: a phone that has not shown up in 5 minutes is probably not coming
+# soon, so try less often instead of waking the Wi-Fi radio every 15s for hours
+# (2026-11-28: 584 tries in a 3 hour outage). Back to fast once online again.
+retry_after() {  # retry_after SECONDS_OFFLINE: seconds to wait between tries
+  if (( $1 < 300 )); then echo "$RETRY"
+  elif (( $1 < 1800 )); then echo 120
+  else echo 600; fi   # never slower than every 10 minutes
+}
 
 KEEPALIVE_PID=""
 WATCH_PID=""
@@ -493,7 +504,7 @@ CANDS
 $cands
 CANDS
   fi
-  # The offline branch now tries the hotspot again every RETRY seconds.
+  # The offline branch now tries the hotspot again (retry_after sets how often).
 }
 
 # ---- low power: Low Power Mode while the lid is shut ------------------------
@@ -593,13 +604,14 @@ watch_lid_power() {  # watch_lid_power KEY
 
 watch_wifi() {
   local offline_since=0 last_try=0 tries=0 told_hotspot=0 last_scan=0 now grace msg
+  local wait_s told_wait=$RETRY
   while :; do
     if online; then
       if [ "$offline_since" -ne 0 ]; then
         if on_hotspot; then grace="a phone hotspot"; else grace="another network"; fi
         note "internet is back via $grace ($(( $(date +%s) - offline_since ))s offline)"
       fi
-      offline_since=0 tries=0 told_hotspot=0
+      offline_since=0 tries=0 told_hotspot=0 told_wait=$RETRY
     else
       now=$(date +%s)
       if [ "$offline_since" -eq 0 ]; then
@@ -614,15 +626,21 @@ watch_wifi() {
         told_hotspot=0
         grace=$GRACE_DEAD_NET
         on_wifi || grace=$GRACE_NO_WIFI
-        if (( now - offline_since >= grace && now - last_try >= RETRY )); then
+        wait_s=$(retry_after $(( now - offline_since )))
+        if [ "$wait_s" != "$told_wait" ]; then
+          note "still offline after $(( (now - offline_since) / 60 )) minutes, trying $HOTSPOT every $(( wait_s / 60 )) minutes now"
+          told_wait=$wait_s
+        fi
+        if (( now - offline_since >= grace && now - last_try >= wait_s )); then
           last_try=$now
           tries=$(( tries + 1 ))
           if msg=$(join_hotspot); then
             note "joined hotspot $HOTSPOT"
             for _ in 1 2 3 4 5 6 7 8; do online && break; sleep 2; done
             online || note "joined $HOTSPOT but no internet yet"
-          elif [ "$tries" -eq 1 ] || [ $(( tries % 8 )) -eq 0 ]; then
-            # First failure, then about every 2 minutes, so the log stays readable.
+          elif [ "$tries" -eq 1 ] || [ $(( tries % 8 )) -eq 0 ] || [ "$wait_s" -ge 600 ]; then
+            # First failure, then every 8th (every try once they are 10 minutes
+            # apart), so the log stays readable.
             note "could not join $HOTSPOT (try $tries): $msg"
           fi
         fi

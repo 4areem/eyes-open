@@ -12,6 +12,13 @@ eyes-open --unlocked       # toggle unlocked 24/7 (default: idle lock)
 
 When it stops (Ctrl-C, or the command ends), normal sleep comes back.
 
+**It doesn't turn off your screen saver or lock screen.** With the lid open
+they work like normal: the screen saver comes on after your idle time and the
+Mac locks. Locking never stops anything. Lock the Mac yourself
+(Control-Command-Q), close the lid, put it in a bag: everything keeps running
+behind the lock screen, and it stays online. The only thing eyes-open stops is
+sleep.
+
 ## What it does
 
 - **Stays awake with the lid shut.** `caffeinate` can't do this on battery,
@@ -20,18 +27,23 @@ When it stops (Ctrl-C, or the command ends), normal sleep comes back.
 - **Dims like a real lid close.** The screen normally stays lit with the lid
   down, so about an inch from shut it goes dark. When you open the lid it fades
   back up to your old brightness, following the lid, and is fully back at about
-  65°.
+  80°. The fade is eased and updated 120 times a second, so you don't see it
+  step.
 - **Falls back to your phone's hotspot.** If you set one up and the internet
-  drops (you left the house), it joins the hotspot on its own.
+  drops (you left the house), it joins the hotspot on its own. It tries every
+  15 seconds for the first 5 minutes, then every 2 minutes, then every 10
+  minutes once you've been offline for half an hour, to save battery.
 - **Saves battery with the lid shut (optional).** Turn it on once with
   `eyes-open --low-power`, and from then on Low Power Mode turns on when you
   close the lid and your old power mode comes back when you open it. See
   [Low Power Mode](#low-power-mode-while-the-lid-is-shut).
-- **No lock screen when you open the lid.** The screen stays on behind the
+- **No surprise lock screen from a shut lid.** The screen stays on behind the
   shut lid, so macOS would count you as idle, start the screen saver and lock
-  the Mac. While the lid is shut eyes-open holds a "keep the display on"
-  assertion (`caffeinate -d`), so the screen saver never starts. Once the lid
-  is open again it lets go, and your normal idle lock works.
+  the Mac while it sits in your bag. While the lid is shut eyes-open holds a
+  "keep the display on" assertion (`caffeinate -d`), so the idle timer can't
+  lock it. Once the lid is open again it lets go, and your normal screen saver
+  and idle lock work. If you locked the Mac yourself before closing it, it
+  stays locked and keeps running.
 - **Two screen modes for the open lid.** Idle lock (the default) or unlocked
   24/7. See [Screen modes](#screen-modes-idle-lock-or-unlocked-247).
 - **Leaves nothing behind.** Ctrl-C stops every process it started. If the
@@ -144,8 +156,10 @@ eyes-open --unlocked on       # or set it
 eyes-open --unlocked off
 ```
 
-Shutting the lid never locks the Mac in either mode. The difference is what
-happens with the lid open:
+In both modes your work keeps running whether the Mac is locked or not.
+Shutting the lid never locks the Mac by itself, and locking it yourself
+(Control-Command-Q) always works. The difference is what happens with the lid
+open and nobody touching it:
 
 | Mode | With the lid open |
 | --- | --- |
@@ -173,7 +187,7 @@ Settings can also go in `~/.config/eyes-open/config` or the environment:
 | `EYES_OPEN_HOTSPOT` | empty | hotspot to join when offline (empty turns it off) |
 | `EYES_OPEN_LID_DIM` | `1` | `0` leaves the screen brightness alone |
 | `EYES_OPEN_LID_DARK` | `6` | lid angle in degrees where the screen goes dark |
-| `EYES_OPEN_LID_FULL` | `65` | lid angle where the old brightness is fully back |
+| `EYES_OPEN_LID_FULL` | `80` | lid angle where the old brightness is fully back |
 | `EYES_OPEN_LOW_POWER` | `0` | `1` is Low Power Mode while the lid is shut (`--low-power` sets it) |
 | `EYES_OPEN_LID_LOCK` | `0` | `1` lets macOS lock the screen while the lid is shut |
 | `EYES_OPEN_UNLOCKED` | `0` | `1` is unlocked 24/7: never locks, lid open or shut (`--unlocked` sets it) |
